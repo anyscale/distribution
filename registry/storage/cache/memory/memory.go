@@ -3,11 +3,11 @@ package memory
 import (
 	"context"
 	"math"
+	"sync"
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/registry/storage/cache"
 	"github.com/distribution/reference"
-	"github.com/hashicorp/golang-lru/arc/v2"
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
@@ -27,22 +27,15 @@ type descriptorCacheKey struct {
 }
 
 type inMemoryBlobDescriptorCacheProvider struct {
-	lru *arc.ARCCache[descriptorCacheKey, v1.Descriptor]
+	mu  sync.Mutex
+	lru map[descriptorCacheKey]v1.Descriptor
 }
 
 // NewInMemoryBlobDescriptorCacheProvider returns a new mapped-based cache for
 // storing blob descriptor data.
 func NewInMemoryBlobDescriptorCacheProvider(size int) cache.BlobDescriptorCacheProvider {
-	if size <= 0 {
-		size = math.MaxInt
-	}
-	lruCache, err := arc.NewARC[descriptorCacheKey, v1.Descriptor](size)
-	if err != nil {
-		// NewARC can only fail if size is <= 0, so this unreachable
-		panic(err)
-	}
 	return &inMemoryBlobDescriptorCacheProvider{
-		lru: lruCache,
+		lru: map[descriptorCacheKey]v1.Descriptor{},
 	}
 }
 
@@ -68,10 +61,12 @@ func (imbdcp *inMemoryBlobDescriptorCacheProvider) Stat(ctx context.Context, dgs
 		return v1.Descriptor{}, err
 	}
 
+	imbdcp.mu.Lock()
+	defer imbdcp.mu.Unlock()
 	key := descriptorCacheKey{
 		digest: dgst,
 	}
-	descriptor, ok := imbdcp.lru.Get(key)
+	descriptor, ok := imbdcp.lru[key]
 	if ok {
 		return descriptor, nil
 	}
@@ -79,10 +74,12 @@ func (imbdcp *inMemoryBlobDescriptorCacheProvider) Stat(ctx context.Context, dgs
 }
 
 func (imbdcp *inMemoryBlobDescriptorCacheProvider) Clear(ctx context.Context, dgst digest.Digest) error {
+	imbdcp.mu.Lock()
+	defer imbdcp.mu.Unlock()
 	key := descriptorCacheKey{
 		digest: dgst,
 	}
-	imbdcp.lru.Remove(key)
+	delete(imbdcp.lru, key)
 	return nil
 }
 
@@ -104,10 +101,12 @@ func (imbdcp *inMemoryBlobDescriptorCacheProvider) SetDescriptor(ctx context.Con
 			return err
 		}
 
+		imbdcp.mu.Lock()
+		defer imbdcp.mu.Unlock()
 		key := descriptorCacheKey{
 			digest: dgst,
 		}
-		imbdcp.lru.Add(key, desc)
+		imbdcp.lru[key] = desc
 		return nil
 	}
 	// we already know it, do nothing
@@ -127,11 +126,13 @@ func (rsimbdcp *repositoryScopedInMemoryBlobDescriptorCache) Stat(ctx context.Co
 		return v1.Descriptor{}, err
 	}
 
+	rsimbdcp.parent.mu.Lock()
+	defer rsimbdcp.parent.mu.Unlock()
 	key := descriptorCacheKey{
 		digest: dgst,
 		repo:   rsimbdcp.repo,
 	}
-	descriptor, ok := rsimbdcp.parent.lru.Get(key)
+	descriptor, ok := rsimbdcp.parent.lru[key]
 	if ok {
 		return descriptor, nil
 	}
@@ -139,11 +140,13 @@ func (rsimbdcp *repositoryScopedInMemoryBlobDescriptorCache) Stat(ctx context.Co
 }
 
 func (rsimbdcp *repositoryScopedInMemoryBlobDescriptorCache) Clear(ctx context.Context, dgst digest.Digest) error {
+	rsimbdcp.parent.mu.Lock()
+	defer rsimbdcp.parent.mu.Unlock()
 	key := descriptorCacheKey{
 		digest: dgst,
 		repo:   rsimbdcp.repo,
 	}
-	rsimbdcp.parent.lru.Remove(key)
+	delete(rsimbdcp.parent.lru, key)
 	return nil
 }
 
@@ -156,10 +159,12 @@ func (rsimbdcp *repositoryScopedInMemoryBlobDescriptorCache) SetDescriptor(ctx c
 		return err
 	}
 
+	rsimbdcp.parent.mu.Lock()
 	key := descriptorCacheKey{
 		digest: dgst,
 		repo:   rsimbdcp.repo,
 	}
-	rsimbdcp.parent.lru.Add(key, desc)
+	rsimbdcp.parent.lru[key] = desc
+	rsimbdcp.parent.mu.Unlock()
 	return rsimbdcp.parent.SetDescriptor(ctx, dgst, desc)
 }
