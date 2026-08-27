@@ -2,11 +2,13 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/internal/dcontext"
@@ -17,6 +19,7 @@ import (
 	"github.com/distribution/distribution/v3/registry/storage"
 	memorycache "github.com/distribution/distribution/v3/registry/storage/cache/memory"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
+	events "github.com/docker/go-events"
 )
 
 // TestAppDispatcher builds an application with a test dispatcher and ensures
@@ -273,5 +276,30 @@ func TestAppendAccessRecords(t *testing.T) {
 	expectedResult = []auth.Access{expectedDeleteRecord}
 	if ok := reflect.DeepEqual(result, expectedResult); !ok {
 		t.Fatal("Actual access record differs from expected")
+	}
+}
+
+// TestAppShutdownCancelsContext ensures Shutdown cancels the app's context so
+// background goroutines started by NewApp (e.g. the upload purger) terminate
+// instead of pinning the app in memory.
+func TestAppShutdownCancelsContext(t *testing.T) {
+	app := NewApp(dcontext.Background(), &configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory": nil,
+		},
+	})
+
+	if err := app.Shutdown(); err != nil {
+		t.Fatalf("unexpected error shutting down app: %v", err)
+	}
+
+	select {
+	case <-app.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("app context not canceled after Shutdown")
+	}
+
+	if err := app.events.sink.Write(nil); !errors.Is(err, events.ErrSinkClosed) {
+		t.Fatalf("expected event sink to be closed after Shutdown, got %v", err)
 	}
 }

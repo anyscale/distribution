@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"expvar"
 	"fmt"
 	"math"
@@ -61,6 +62,9 @@ const defaultCheckInterval = 10 * time.Second
 type App struct {
 	context.Context
 
+	// cancel stops background goroutines started by NewApp (e.g. the upload purger).
+	cancel context.CancelFunc
+
 	Config *configuration.Configuration
 
 	router           *mux.Router                    // main application router, configured with dispatchers
@@ -92,9 +96,13 @@ type App struct {
 // requests. The app only implements ServeHTTP and can be wrapped in other
 // handlers accordingly.
 func NewApp(ctx context.Context, config *configuration.Configuration) *App {
+	// Make the app's context cancelable so Shutdown can stop background
+	// goroutines (e.g. the upload purger) that would otherwise leak the app.
+	ctx, cancel := context.WithCancel(ctx)
 	app := &App{
 		Config:  config,
 		Context: ctx,
+		cancel:  cancel,
 		router:  v2.RouterWithPrefix(config.HTTP.Prefix),
 		isCache: config.Proxy.RemoteURL != "",
 	}
@@ -449,10 +457,21 @@ func (app *App) RegisterHealthChecks(healthRegistries ...*health.Registry) {
 
 // Shutdown close the underlying registry
 func (app *App) Shutdown() error {
-	if r, ok := app.registry.(proxy.Closer); ok {
-		return r.Close()
+	if app.cancel != nil {
+		app.cancel()
 	}
-	return nil
+	var errs []error
+	if app.events.sink != nil {
+		if err := app.events.sink.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if r, ok := app.registry.(proxy.Closer); ok {
+		if err := r.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // register a handler with the application, by route name. The handler will be
@@ -1086,12 +1105,19 @@ func startUploadPurger(ctx context.Context, storageDriver storagedriver.StorageD
 		}
 		jitter := time.Duration(randInt.Int64()%60) * time.Minute
 		log.Infof("Starting upload purge in %s", jitter)
-		time.Sleep(jitter)
+		timer := time.NewTimer(jitter)
+		defer timer.Stop()
 
 		for {
+			select {
+			case <-ctx.Done():
+				log.Info("Upload purger stopped")
+				return
+			case <-timer.C:
+			}
 			storage.PurgeUploads(ctx, storageDriver, time.Now().Add(-purgeAgeDuration), !dryRunBool)
 			log.Infof("Starting upload purge in %s", intervalDuration)
-			time.Sleep(intervalDuration)
+			timer.Reset(intervalDuration)
 		}
 	}()
 }
