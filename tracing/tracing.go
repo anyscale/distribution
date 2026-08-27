@@ -2,6 +2,7 @@ package tracing
 
 import (
 	"context"
+	"sync"
 
 	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/version"
@@ -26,9 +27,33 @@ const (
 	AttributePrefix = "io.cncf.distribution."
 )
 
+var (
+	initMu   sync.Mutex
+	initDone bool
+)
+
 // InitOpenTelemetry initializes OpenTelemetry for the application. This function sets up the
 // necessary components for collecting telemetry data, such as traces.
+//
+// It configures process-global state (the global TracerProvider, error handler, and
+// propagator), so it initializes at most once per process; once it has succeeded,
+// subsequent calls are no-ops (a failed attempt may be retried). This also keeps
+// repeated registry construction (e.g. on config reload) from leaking a
+// BatchSpanProcessor per call.
 func InitOpenTelemetry(ctx context.Context) error {
+	initMu.Lock()
+	defer initMu.Unlock()
+	if initDone {
+		return nil
+	}
+	if err := initOpenTelemetry(ctx); err != nil {
+		return err
+	}
+	initDone = true
+	return nil
+}
+
+func initOpenTelemetry(ctx context.Context) error {
 	res := resource.NewWithAttributes(
 		semconv.SchemaURL,
 		semconv.ServiceNameKey.String(serviceName),

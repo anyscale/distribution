@@ -165,6 +165,10 @@ func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Reg
 
 	err = tracing.InitOpenTelemetry(app.Context)
 	if err != nil {
+		// The app is being discarded; stop its background goroutines.
+		if shutdownErr := app.Shutdown(); shutdownErr != nil {
+			err = errors.Join(err, shutdownErr)
+		}
 		return nil, fmt.Errorf("error during open telemetry initialization: %v", err)
 	}
 	if config.HTTP.H2C.Enabled {
